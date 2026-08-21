@@ -14,5 +14,10 @@ dependencies:
 
 An example of how to use this component can be found in the `examples` folder. This example demonstrates how to initialize the micro wake word component, configure it, and handle wake word detection events.
 
+Applications whose board SDK already owns the microphone can use
+`ExternalAudioMicrophone` and feed mono signed-16 PCM at 16 kHz. This avoids a
+second I2S configuration and keeps microphone pins, clocks, gain, and power
+sequencing in the vendor-supported board library.
+
 ### Thanks
 This project would not even exist had it not been for all the hard work done by [@kahrendt](https://www.github.com/kahrendt) and the [ESPHome](https://github.com/esphome) team.
