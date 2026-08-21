@@ -13,6 +13,7 @@
 #include <tensorflow/lite/micro/micro_interpreter.h>
 #include <tensorflow/lite/micro/micro_mutable_op_resolver.h>
 
+#include <algorithm>
 #include <cmath>
 
 namespace esphome
@@ -114,8 +115,10 @@ void MicroWakeWord::set_wake_word_model_parameters(
 }
 
 float MicroWakeWord::get_wake_word_probability() const {
-  if (this->wake_word_models_.empty()) return 0.0f;
-  return this->wake_word_models_.front().current_probability();
+  float probability = 0.0f;
+  for (const auto &model : this->wake_word_models_)
+    probability = std::max(probability, model.current_probability());
+  return probability;
 }
 
 #ifdef USE_MICRO_WAKE_WORD_VAD
