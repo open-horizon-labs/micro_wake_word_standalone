@@ -17,7 +17,7 @@ namespace microphone {
 class ExternalAudioMicrophone final : public Microphone {
  public:
   explicit ExternalAudioMicrophone(size_t capacity_bytes = 8192);
-  ~ExternalAudioMicrophone() override;
+  ~ExternalAudioMicrophone();
 
   ExternalAudioMicrophone(const ExternalAudioMicrophone &) = delete;
   ExternalAudioMicrophone &operator=(const ExternalAudioMicrophone &) = delete;
