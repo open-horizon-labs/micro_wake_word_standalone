@@ -20,6 +20,9 @@ class StreamingModel {
 
   bool perform_streaming_inference(const int8_t features[PREPROCESSOR_FEATURE_SIZE]);
 
+  /// @brief Returns the mean probability in the active detection window.
+  float current_probability() const;
+
   /// @brief Sets all recent_streaming_probabilities to 0
   void reset_probabilities();
 
@@ -59,6 +62,9 @@ class WakeWordModel final : public StreamingModel {
   /// cutoff
   /// @return True if wake word is detected, false otherwise
   bool determine_detected() override;
+
+  void set_detection_parameters(float probability_cutoff,
+                                size_t sliding_window_size);
 
   const std::string &get_wake_word() const { return this->wake_word_; }
 

@@ -43,6 +43,8 @@ namespace esphome
       void stop();
 
       bool is_running() const { return this->state_ != State::IDLE; }
+      State get_state() const { return this->state_; }
+      float get_wake_word_probability() const;
 
       void set_features_step_size(uint8_t step_size)
       {
@@ -62,6 +64,9 @@ namespace esphome
                                size_t sliding_window_average_size,
                                const std::string &wake_word,
                                size_t tensor_arena_size);
+
+      void set_wake_word_model_parameters(float probability_cutoff,
+                                          size_t sliding_window_size);
 
       void add_detection_callback(std::function<void(std::string)> &&detection_callback)
       {
