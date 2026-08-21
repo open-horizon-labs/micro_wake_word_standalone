@@ -67,6 +67,8 @@ enum class RetryResult { DONE, RETRY };
 
 class Component {
  public:
+  virtual ~Component() = default;
+
   /** Where the component's initialization should happen.
    *
    * Analogous to Arduino's setup(). This method is guaranteed to only be called once.
