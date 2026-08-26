@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 static const char *const TAG = "micro_wake_word";
 
@@ -241,7 +242,8 @@ OrderedStateModel::OrderedStateModel(const uint8_t *model_start,
                                      float collision_beta,
                                      float display_probability_cutoff,
                                      const std::string &wake_word,
-                                     size_t tensor_arena_size) {
+                                     size_t tensor_arena_size,
+                                     size_t primer_offset) {
   this->model_start_ = model_start;
   this->tensor_arena_size_ = tensor_arena_size;
   this->wake_word_ = wake_word;
@@ -249,6 +251,7 @@ OrderedStateModel::OrderedStateModel(const uint8_t *model_start,
   this->sliding_window_size_ = 1;
   this->last_n_index_ = 0;
   this->recent_streaming_probabilities_.resize(1, 0);
+  this->primer_ = OrderedStateStreamPrimer(primer_offset);
   this->reset_decoder();
   this->decoder_.set_beta(collision_beta);
   this->set_detection_threshold(raw_score_threshold,
@@ -260,7 +263,7 @@ bool OrderedStateModel::output_tensor_is_valid_(
   return output != nullptr && output->type == kTfLiteUInt8 &&
          output->dims->size == 3 && output->dims->data[0] == 1 &&
          output->dims->data[1] == 1 &&
-         output->dims->data[2] == KizzViterbiDecoder::kOutputCount;
+         output->dims->data[2] == KizzForwardSumDecoder::kOutputCount;
 }
 
 void OrderedStateModel::log_model_config() {
@@ -281,6 +284,8 @@ void OrderedStateModel::set_detection_threshold(
 }
 
 void OrderedStateModel::reset_decoder() {
+  this->current_stride_step_ = 0;
+  this->primer_.reset();
   this->decoder_.reset();
   this->decoder_.set_threshold(this->raw_score_threshold_);
   this->decoder_.set_beta(this->collision_beta_);
@@ -301,6 +306,39 @@ float OrderedStateModel::ordered_probability() const {
 
 bool OrderedStateModel::perform_ordered_inference(
     const int8_t features[PREPROCESSOR_FEATURE_SIZE]) {
+  if (!this->primer_.primed()) {
+    if (this->interpreter_ == nullptr) return false;
+
+    TfLiteTensor *input = this->interpreter_->input(0);
+    const uint8_t stride = input->dims->data[1];
+    if (stride != OrderedStateStreamPrimer::kStride ||
+        this->primer_.primer_offset() >= stride) {
+      ESP_LOGE(TAG, "Ordered model primer requires a 3-frame input stride.");
+      return false;
+    }
+
+    int8_t primer[OrderedStateStreamPrimer::kStride]
+                 [PREPROCESSOR_FEATURE_SIZE];
+    if (!this->primer_.capture(features, primer,
+                               static_cast<int8_t>(input->params.zero_point)))
+      return true;
+
+    for (size_t row = 0; row < OrderedStateStreamPrimer::kStride; ++row) {
+      std::memcpy(tflite::GetTensorData<int8_t>(input) +
+                      row * PREPROCESSOR_FEATURE_SIZE,
+                  primer[row], PREPROCESSOR_FEATURE_SIZE);
+    }
+    // This call establishes the same recurrent/streaming state as the
+    // offline phase-primer.  Its logits correspond to the artificial zero
+    // prefix and the observed frames 0/1, so they must not reach the decoder.
+    if (this->interpreter_->Invoke() != kTfLiteOk) {
+      ESP_LOGW(TAG, "Ordered model primer invoke failed");
+      return false;
+    }
+    this->current_stride_step_ = 0;
+    return true;
+  }
+
   const uint8_t stride = this->interpreter_ == nullptr
                              ? 0
                              : this->interpreter_->input(0)->dims->data[1];
@@ -311,10 +349,11 @@ bool OrderedStateModel::perform_ordered_inference(
 
   const TfLiteTensor *output = this->interpreter_->output(0);
   if (!this->output_tensor_is_valid_(output) ||
-      output->bytes < KizzViterbiDecoder::kOutputCount)
+      output->bytes < KizzForwardSumDecoder::kOutputCount)
     return false;
-  if (!this->decoder_.step_quantized(output->data.uint8, output->params.scale,
-                                     output->params.zero_point))
+  if (!this->decoder_.step_quantized_uint8(
+          output->data.uint8, output->params.scale,
+          output->params.zero_point))
     return false;
   this->completion_score_ = this->decoder_.score().canonical_fit;
   return true;
