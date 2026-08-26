@@ -14,6 +14,9 @@ namespace micro_wake_word {
 // Scores are length-normalized by phone count, matching the ordered decoder's
 // score contract.  A window is eligible only when canonical - best_collision
 // >= beta; the eligible window with the greatest canonical score is selected.
+// Canonical paths are evaluated first so collision paths can be skipped for
+// windows below the immutable deployment threshold. This preserves every
+// accept/reject decision while making ordinary non-wake audio much cheaper.
 //
 // There is no steady-state allocation.  Configuration is copied into bounded
 // arrays during setup.  The forward recurrence uses fixed stack scratch sized
@@ -40,8 +43,14 @@ class KizzForwardSumDecoder final {
   KizzForwardSumDecoder();
 
   void reset();
-  void set_threshold(float threshold) { this->threshold_ = threshold; }
-  void set_beta(float beta) { this->beta_ = beta; }
+  void set_threshold(float threshold) {
+    this->threshold_ = threshold;
+    this->current_score_ = this->compute_score_();
+  }
+  void set_beta(float beta) {
+    this->beta_ = beta;
+    this->current_score_ = this->compute_score_();
+  }
   void set_cooldown_frames(size_t frames) { this->cooldown_frames_ = frames; }
 
   bool set_canonical_path(const uint8_t *path, size_t length);
@@ -67,6 +76,9 @@ class KizzForwardSumDecoder final {
   size_t buffered_frames() const { return this->frame_count_; }
   int32_t frame_index() const { return this->frame_index_; }
   size_t cooldown_remaining() const { return this->cooldown_remaining_; }
+  size_t path_evaluation_count() const {
+    return this->path_evaluation_count_;
+  }
 
  private:
   static constexpr uint8_t kDefaultWindowLengths[kMaxWindowLengths] =
@@ -94,7 +106,6 @@ class KizzForwardSumDecoder final {
   Score compute_score_() const;
   float score_path_(size_t length, const uint8_t *path,
                     size_t path_length) const;
-  Score score_window_(size_t length, int32_t start_frame) const;
 
   float frames_[kMaxWindowFrames][kOutputCount]{};
   uint8_t canonical_[kMaxPathLength]{};
@@ -112,6 +123,7 @@ class KizzForwardSumDecoder final {
   size_t cooldown_remaining_{0};
   bool last_detection_{false};
   Score current_score_{};
+  mutable size_t path_evaluation_count_{0};
 };
 
 }  // namespace micro_wake_word

@@ -119,10 +119,11 @@ int main(int argc, char **argv) {
     } else accepted = decoder.step(frame);
     if (!accepted) return 2;
     const auto score = decoder.score();
-    std::printf("%d %d %.9f %.9f %.9f %d %zu\n", score.start_frame,
+    std::printf("%d %d %.9f %.9f %.9f %d %zu %zu\n", score.start_frame,
                 score.end_frame, score.canonical_fit, score.collision_fit,
                 score.collision_margin, decoder.detected(),
-                decoder.cooldown_remaining());
+                decoder.cooldown_remaining(),
+                decoder.path_evaluation_count());
   }
 }
 '''
@@ -142,7 +143,7 @@ int main(int argc, char **argv) {
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
-    def run_decoder(self, frames, *, beta=-100.0, threshold=0.0, cooldown=0, mode=0, custom=False, reset=False):
+    def run_decoder(self, frames, *, beta=-100.0, threshold=-100.0, cooldown=0, mode=0, custom=False, reset=False):
         payload = "\n".join(" ".join(f"{value:.9g}" for value in frame) for frame in frames)
         output = subprocess.check_output(
             [str(self.binary), str(beta), str(threshold), str(cooldown), str(mode)]
@@ -202,6 +203,34 @@ int main(int argc, char **argv) {
         fields = self.run_decoder(frames, beta=0.0, threshold=-100.0)[-1]
         self.assertEqual(int(fields[0]), 0)
         self.assertEqual(int(fields[5]), 0)
+
+    def test_below_threshold_audio_skips_collision_paths_without_changing_decision(self):
+        rng = random.Random(238)
+        frames = [[rng.gauss(0.0, 1.0) for _ in range(TOKENS)] for _ in range(80)]
+        threshold = -2.0
+        actual = self.run_decoder(frames, beta=0.0, threshold=threshold)
+        history = []
+        for frame, fields in zip(frames, actual):
+            history.append(frame)
+            expected = reference_score(history, beta=0.0)
+            expected_detection = int(
+                math.isfinite(expected[2]) and expected[2] >= threshold
+            )
+            self.assertEqual(int(fields[5]), expected_detection)
+        self.assertEqual(int(actual[-1][5]), 0)
+        self.assertLessEqual(int(actual[-1][7]), len(WINDOWS))
+
+    def test_threshold_candidate_still_evaluates_collision_paths(self):
+        frames = []
+        for token in CANONICAL:
+            frame = [-8.0] * TOKENS
+            frame[token] = 8.0
+            frames.append(frame)
+        fields = self.run_decoder(
+            frames, beta=0.0, threshold=-100.0
+        )[-1]
+        self.assertEqual(int(fields[5]), 1)
+        self.assertGreater(int(fields[7]), 1)
 
     def test_cooldown_is_deterministic_and_reset_is_reproducible(self):
         frames = []

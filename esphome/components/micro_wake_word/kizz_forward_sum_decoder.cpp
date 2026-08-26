@@ -44,6 +44,7 @@ void KizzForwardSumDecoder::reset() {
   this->last_detection_ = false;
   this->current_score_ = {0, 0, kNegativeInfinity, kNegativeInfinity,
                           kNegativeInfinity};
+  this->path_evaluation_count_ = 0;
   for (size_t frame = 0; frame < kMaxWindowFrames; ++frame)
     for (size_t token = 0; token < kOutputCount; ++token)
       this->frames_[frame][token] = kNegativeInfinity;
@@ -172,6 +173,7 @@ bool KizzForwardSumDecoder::append_log_probs_(
 
 float KizzForwardSumDecoder::score_path_(size_t length, const uint8_t *path,
                                          size_t path_length) const {
+  ++this->path_evaluation_count_;
   uint8_t expanded[kMaxPathStates]{};
   size_t state_count = 1;
   expanded[0] = kBlank;
@@ -205,36 +207,87 @@ float KizzForwardSumDecoder::score_path_(size_t length, const uint8_t *path,
          static_cast<float>(path_length);
 }
 
-KizzForwardSumDecoder::Score KizzForwardSumDecoder::score_window_(
-    size_t length, int32_t start_frame) const {
-  Score result{start_frame, start_frame + static_cast<int32_t>(length),
-               kNegativeInfinity, kNegativeInfinity, kNegativeInfinity};
-  result.canonical_fit =
-      score_path_(length, this->canonical_, this->canonical_length_);
-  for (size_t i = 0; i < this->collision_count_; ++i)
-    result.collision_fit = std::max(
-        result.collision_fit,
-        score_path_(length, this->collisions_[i], this->collision_lengths_[i]));
-  result.collision_margin = result.canonical_fit - result.collision_fit;
-  return result;
-}
-
 KizzForwardSumDecoder::Score KizzForwardSumDecoder::compute_score_() const {
-  Score best{0, this->frame_index_, kNegativeInfinity, kNegativeInfinity,
-             kNegativeInfinity};
-  if (this->frame_count_ == 0) return best;
+  this->path_evaluation_count_ = 0;
+  Score raw_best{0, this->frame_index_, kNegativeInfinity, kNegativeInfinity,
+                 kNegativeInfinity};
+  if (this->frame_count_ == 0) return raw_best;
+
+  Score candidates[kMaxWindowLengths]{};
+  size_t candidate_count = 0;
   for (size_t i = 0; i < this->window_length_count_; ++i) {
     const size_t length =
         std::min(static_cast<size_t>(this->window_lengths_[i]), this->frame_count_);
-    const Score candidate = score_window_(
-        length, this->frame_index_ - static_cast<int32_t>(length));
-    if (candidate.collision_margin < this->beta_) continue;
-    if (candidate.canonical_fit > best.canonical_fit ||
-        (candidate.canonical_fit == best.canonical_fit &&
-         candidate.collision_margin > best.collision_margin))
-      best = candidate;
+    bool duplicate = false;
+    for (size_t prior = 0; prior < candidate_count; ++prior) {
+      if (static_cast<size_t>(candidates[prior].end_frame -
+                              candidates[prior].start_frame) == length) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+
+    Score candidate{this->frame_index_ - static_cast<int32_t>(length),
+                    this->frame_index_, kNegativeInfinity, kNegativeInfinity,
+                    kNegativeInfinity};
+    candidate.canonical_fit =
+        score_path_(length, this->canonical_, this->canonical_length_);
+    candidates[candidate_count++] = candidate;
+    if (candidate.canonical_fit > raw_best.canonical_fit)
+      raw_best = candidate;
   }
-  return best;
+
+  // Collision scores cannot rescue a canonical score below threshold, so the
+  // exact detector decision is already known. raw_best remains useful for
+  // below-threshold UI/diagnostic telemetry.
+  if (raw_best.canonical_fit < this->threshold_) return raw_best;
+
+  bool evaluated[kMaxWindowLengths]{};
+  Score best_eligible{0, this->frame_index_, kNegativeInfinity,
+                      kNegativeInfinity, kNegativeInfinity};
+  for (size_t pass = 0; pass < candidate_count; ++pass) {
+    size_t selected = candidate_count;
+    for (size_t i = 0; i < candidate_count; ++i) {
+      if (evaluated[i]) continue;
+      if (selected == candidate_count ||
+          candidates[i].canonical_fit > candidates[selected].canonical_fit)
+        selected = i;
+    }
+    if (selected == candidate_count ||
+        candidates[selected].canonical_fit < this->threshold_)
+      break;
+
+    evaluated[selected] = true;
+    Score candidate = candidates[selected];
+    const size_t length = static_cast<size_t>(candidate.end_frame -
+                                               candidate.start_frame);
+    for (size_t i = 0; i < this->collision_count_; ++i) {
+      candidate.collision_fit = std::max(
+          candidate.collision_fit,
+          score_path_(length, this->collisions_[i],
+                      this->collision_lengths_[i]));
+    }
+    candidate.collision_margin =
+        candidate.canonical_fit - candidate.collision_fit;
+    if (candidate.start_frame == raw_best.start_frame)
+      raw_best = candidate;
+    if (candidate.collision_margin >= this->beta_ &&
+        (candidate.canonical_fit > best_eligible.canonical_fit ||
+         (candidate.canonical_fit == best_eligible.canonical_fit &&
+          candidate.collision_margin > best_eligible.collision_margin)))
+      best_eligible = candidate;
+
+    float remaining_best = kNegativeInfinity;
+    for (size_t i = 0; i < candidate_count; ++i)
+      if (!evaluated[i])
+        remaining_best =
+            std::max(remaining_best, candidates[i].canonical_fit);
+    if (std::isfinite(best_eligible.canonical_fit) &&
+        remaining_best < best_eligible.canonical_fit)
+      break;
+  }
+  return std::isfinite(best_eligible.canonical_fit) ? best_eligible : raw_best;
 }
 
 }  // namespace micro_wake_word
