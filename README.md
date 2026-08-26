@@ -37,5 +37,30 @@ The host must remain the only owner of the microphone peripheral. Stop the
 wake-word engine before handing audio ownership to a speaker, then restart it
 after the vendor microphone API is running again.
 
+## Compact phoneme wake models
+
+`MicroWakeWord::add_ordered_state_model` supports a streaming model whose
+output tensor is exactly `uint8[1,1,20]`. The runtime applies the bounded
+Kizz Control CTC/Viterbi contract to that single model's logits, including
+declared phonetic-collision paths. This is deterministic decoding, not a
+second neural verifier.
+
+The raw score threshold must come from qualification of the exact INT8
+artifact. It is passed explicitly alongside the collision margin (`beta`) so
+the component contains no guessed or model-specific default threshold:
+
+```cpp
+wake_word.add_ordered_state_model(
+    model_start,
+    qualified_int8_raw_score_threshold,
+    0.0f,  // qualified collision beta
+    0.70f, // UI/telemetry probability at the raw threshold
+    "Kizz Control",
+    tensor_arena_bytes);
+```
+
+The model and decoder use one interpreter and one tensor arena. The class
+rejects scalar or differently shaped artifacts at load time.
+
 ### Thanks
 This project would not even exist had it not been for all the hard work done by [@kahrendt](https://www.github.com/kahrendt) and the [ESPHome](https://github.com/esphome) team.
