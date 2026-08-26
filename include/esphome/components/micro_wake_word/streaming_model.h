@@ -3,10 +3,13 @@
 #ifdef USE_ESP_IDF
 
 #include "preprocessor_settings.h"
+#include "esphome/components/micro_wake_word/kizz_viterbi_decoder.h"
 
 #include <tensorflow/lite/core/c/common.h>
 #include <tensorflow/lite/micro/micro_interpreter.h>
 #include <tensorflow/lite/micro/micro_mutable_op_resolver.h>
+
+#include <cmath>
 
 namespace esphome {
 namespace micro_wake_word {
@@ -35,6 +38,9 @@ class StreamingModel {
   void unload_model();
 
  protected:
+  virtual bool output_tensor_is_valid_(const TfLiteTensor *output) const = 0;
+  virtual const char *output_tensor_contract_() const = 0;
+
   uint8_t current_stride_step_{0};
 
   float probability_cutoff_;
@@ -69,7 +75,43 @@ class WakeWordModel final : public StreamingModel {
   const std::string &get_wake_word() const { return this->wake_word_; }
 
  protected:
+  bool output_tensor_is_valid_(const TfLiteTensor *output) const override;
+  const char *output_tensor_contract_() const override { return "1x1 uint8"; }
   std::string wake_word_;
+};
+
+// A single compact acoustic model emits phoneme logits. Phrase ordering,
+// collision rejection, and thresholding are deterministic runtime operations;
+// no second verifier model or tensor arena is involved.
+class OrderedStateModel final : public StreamingModel {
+ public:
+  OrderedStateModel(const uint8_t *model_start, float raw_score_threshold,
+                    float collision_beta, float display_probability_cutoff,
+                    const std::string &wake_word, size_t tensor_arena_size);
+
+  void log_model_config() override;
+  bool determine_detected() override;
+  void set_detection_threshold(float raw_score_threshold,
+                               float display_probability_cutoff);
+  void reset_decoder();
+  float ordered_probability() const;
+  float completion_score() const { return this->completion_score_; }
+  const std::string &get_wake_word() const { return this->wake_word_; }
+  bool perform_ordered_inference(
+      const int8_t features[PREPROCESSOR_FEATURE_SIZE]);
+
+ protected:
+  bool output_tensor_is_valid_(const TfLiteTensor *output) const override;
+  const char *output_tensor_contract_() const override {
+    return "1x1x20 uint8";
+  }
+
+  std::string wake_word_;
+  float completion_score_{-INFINITY};
+  float raw_score_threshold_{0.0f};
+  float collision_beta_{0.0f};
+  float display_probability_cutoff_{0.70f};
+  KizzViterbiDecoder decoder_;
 };
 
 class VADModel final : public StreamingModel {
@@ -82,6 +124,10 @@ class VADModel final : public StreamingModel {
   /// cutoff
   /// @return True if voice activity is detected, false otherwise
   bool determine_detected() override;
+
+ protected:
+  bool output_tensor_is_valid_(const TfLiteTensor *output) const override;
+  const char *output_tensor_contract_() const override { return "1x1 uint8"; }
 };
 
 }  // namespace micro_wake_word

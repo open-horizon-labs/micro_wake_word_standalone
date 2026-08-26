@@ -5,6 +5,9 @@
 #include "esp_log.h"
 #include "esphome/core/helpers.h"
 
+#include <algorithm>
+#include <cmath>
+
 static const char *const TAG = "micro_wake_word";
 
 namespace esphome {
@@ -80,17 +83,16 @@ bool StreamingModel::load_model(
       return false;
     }
 
-    // Verify output tensor matches expected values
+    // Each concrete runtime declares its exact output contract. This prevents
+    // a scalar wake model and the 20-logit phoneme student from being silently
+    // interchanged at deployment.
     TfLiteTensor *output = this->interpreter_->output(0);
-    if ((output->dims->size != 2) || (output->dims->data[0] != 1) ||
-        (output->dims->data[1] != 1)) {
-      ESP_LOGE(TAG, "Streaming model tensor output dimension is not 1x1.");
-    }
-
-    if (output->type != kTfLiteUInt8) {
-      ESP_LOGE(TAG, "Streaming model tensor output is not uint8.");
+    if (!this->output_tensor_is_valid_(output)) {
+      ESP_LOGE(TAG, "Streaming model output does not satisfy %s.",
+               this->output_tensor_contract_());
       return false;
     }
+    this->current_stride_step_ = 0;
   }
 
   ESP_LOGI(TAG, "Actual tensor arena size is %d", this->interpreter_->arena_used_bytes());
@@ -100,6 +102,7 @@ bool StreamingModel::load_model(
 
 void StreamingModel::unload_model() {
   this->interpreter_.reset();
+  this->current_stride_step_ = 0;
 
   ExternalRAMAllocator<uint8_t> arena_allocator(
       ExternalRAMAllocator<uint8_t>::ALLOW_FAILURE);
@@ -174,6 +177,13 @@ WakeWordModel::WakeWordModel(const uint8_t *model_start,
   this->tensor_arena_size_ = tensor_arena_size;
 };
 
+bool WakeWordModel::output_tensor_is_valid_(
+    const TfLiteTensor *output) const {
+  return output != nullptr && output->type == kTfLiteUInt8 &&
+         output->dims->size == 2 && output->dims->data[0] == 1 &&
+         output->dims->data[1] == 1;
+}
+
 bool WakeWordModel::determine_detected() {
   const float sliding_window_average = this->current_probability();
 
@@ -207,6 +217,12 @@ VADModel::VADModel(const uint8_t *model_start, float probability_cutoff,
   this->tensor_arena_size_ = tensor_arena_size;
 };
 
+bool VADModel::output_tensor_is_valid_(const TfLiteTensor *output) const {
+  return output != nullptr && output->type == kTfLiteUInt8 &&
+         output->dims->size == 2 && output->dims->data[0] == 1 &&
+         output->dims->data[1] == 1;
+}
+
 bool VADModel::determine_detected() {
   uint32_t sum = 0;
   for (auto &prob : this->recent_streaming_probabilities_) {
@@ -218,6 +234,94 @@ bool VADModel::determine_detected() {
       static_cast<float>(255 * this->sliding_window_size_);
 
   return sliding_window_average > this->probability_cutoff_;
+}
+
+OrderedStateModel::OrderedStateModel(const uint8_t *model_start,
+                                     float raw_score_threshold,
+                                     float collision_beta,
+                                     float display_probability_cutoff,
+                                     const std::string &wake_word,
+                                     size_t tensor_arena_size) {
+  this->model_start_ = model_start;
+  this->tensor_arena_size_ = tensor_arena_size;
+  this->wake_word_ = wake_word;
+  this->collision_beta_ = collision_beta;
+  this->sliding_window_size_ = 1;
+  this->last_n_index_ = 0;
+  this->recent_streaming_probabilities_.resize(1, 0);
+  this->reset_decoder();
+  this->decoder_.set_beta(collision_beta);
+  this->set_detection_threshold(raw_score_threshold,
+                                display_probability_cutoff);
+}
+
+bool OrderedStateModel::output_tensor_is_valid_(
+    const TfLiteTensor *output) const {
+  return output != nullptr && output->type == kTfLiteUInt8 &&
+         output->dims->size == 3 && output->dims->data[0] == 1 &&
+         output->dims->data[1] == 1 &&
+         output->dims->data[2] == KizzViterbiDecoder::kOutputCount;
+}
+
+void OrderedStateModel::log_model_config() {
+  ESP_LOGI(TAG, "    - Ordered Wake Word: %s", this->wake_word_.c_str());
+  ESP_LOGI(TAG, "      Raw score threshold: %.6f",
+           static_cast<double>(this->raw_score_threshold_));
+  ESP_LOGI(TAG, "      Collision beta: %.6f",
+           static_cast<double>(this->collision_beta_));
+}
+
+void OrderedStateModel::set_detection_threshold(
+    float raw_score_threshold, float display_probability_cutoff) {
+  if (!std::isfinite(raw_score_threshold)) return;
+  this->raw_score_threshold_ = raw_score_threshold;
+  this->display_probability_cutoff_ = std::max(
+      0.001f, std::min(0.999f, display_probability_cutoff));
+  this->decoder_.set_threshold(raw_score_threshold);
+}
+
+void OrderedStateModel::reset_decoder() {
+  this->decoder_.reset();
+  this->decoder_.set_threshold(this->raw_score_threshold_);
+  this->decoder_.set_beta(this->collision_beta_);
+  this->completion_score_ = -INFINITY;
+}
+
+float OrderedStateModel::ordered_probability() const {
+  if (!std::isfinite(this->completion_score_)) return 0.0f;
+  const float cutoff_logit = std::log(
+      this->display_probability_cutoff_ /
+      (1.0f - this->display_probability_cutoff_));
+  const float shifted = this->completion_score_ - this->raw_score_threshold_ +
+                        cutoff_logit;
+  if (shifted >= 40.0f) return 1.0f;
+  if (shifted <= -40.0f) return 0.0f;
+  return 1.0f / (1.0f + std::exp(-shifted));
+}
+
+bool OrderedStateModel::perform_ordered_inference(
+    const int8_t features[PREPROCESSOR_FEATURE_SIZE]) {
+  const uint8_t stride = this->interpreter_ == nullptr
+                             ? 0
+                             : this->interpreter_->input(0)->dims->data[1];
+  const bool emits_frame =
+      stride > 0 && this->current_stride_step_ + 1 >= stride;
+  if (!this->perform_streaming_inference(features)) return false;
+  if (!emits_frame) return true;
+
+  const TfLiteTensor *output = this->interpreter_->output(0);
+  if (!this->output_tensor_is_valid_(output) ||
+      output->bytes < KizzViterbiDecoder::kOutputCount)
+    return false;
+  if (!this->decoder_.step_quantized(output->data.uint8, output->params.scale,
+                                     output->params.zero_point))
+    return false;
+  this->completion_score_ = this->decoder_.score().canonical_fit;
+  return true;
+}
+
+bool OrderedStateModel::determine_detected() {
+  return this->decoder_.detected();
 }
 
 }  // namespace micro_wake_word

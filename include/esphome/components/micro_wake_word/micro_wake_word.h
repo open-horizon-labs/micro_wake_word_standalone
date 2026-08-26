@@ -45,6 +45,7 @@ namespace esphome
       bool is_running() const { return this->state_ != State::IDLE; }
       State get_state() const { return this->state_; }
       float get_wake_word_probability() const;
+      float get_ordered_state_score() const;
 
       void set_features_step_size(uint8_t step_size)
       {
@@ -65,8 +66,17 @@ namespace esphome
                                const std::string &wake_word,
                                size_t tensor_arena_size);
 
+      void add_ordered_state_model(const uint8_t *model_start,
+                                   float raw_score_threshold,
+                                   float collision_beta,
+                                   float display_probability_cutoff,
+                                   const std::string &wake_word,
+                                   size_t tensor_arena_size);
+
       void set_wake_word_model_parameters(float probability_cutoff,
                                           size_t sliding_window_size);
+      void set_ordered_state_model_threshold(float raw_score_threshold,
+                                             float display_probability_cutoff);
 
       void add_detection_callback(std::function<void(std::string)> &&detection_callback)
       {
@@ -88,6 +98,7 @@ namespace esphome
       std::unique_ptr<RingBuffer> ring_buffer_;
 
       std::vector<WakeWordModel> wake_word_models_;
+      std::unique_ptr<OrderedStateModel> ordered_state_model_;
 
 #ifdef USE_MICRO_WAKE_WORD_VAD
       std::unique_ptr<VADModel> vad_model_;
