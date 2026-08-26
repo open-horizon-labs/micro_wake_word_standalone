@@ -195,8 +195,19 @@ float MicroWakeWord::get_ordered_state_score() const {
         this->microphone_->stop();
         this->set_state_(State::STOPPING_MICROPHONE);
         this->high_freq_.stop();
-        this->unload_models_();
-        this->deallocate_buffers_();
+        if (this->retain_resources_on_stop_)
+        {
+          // A retained detector is reset before the next start(), but its
+          // allocations remain stable across microphone/speaker handoffs.
+          this->reset_states_();
+          FrontendReset(&this->frontend_state_);
+        }
+        else
+        {
+          this->unload_models_();
+          this->deallocate_buffers_();
+          this->resources_loaded_ = false;
+        }
         break;
       case State::STOPPING_MICROPHONE:
         if (this->microphone_->is_stopped())
@@ -224,13 +235,21 @@ float MicroWakeWord::get_ordered_state_score() const {
         return;
       }
 
-      if (!this->load_models_() || !this->allocate_buffers_())
+      if (this->state_ != State::IDLE)
+      {
+        ESP_LOGW(TAG, "Wake word is already running");
+        return;
+      }
+
+      if (!this->resources_loaded_ &&
+          (!this->load_models_() || !this->allocate_buffers_()))
       {
         ESP_LOGE(TAG, "Failed to load the wake word model(s) or allocate buffers");
         this->status_set_error();
       }
       else
       {
+        this->resources_loaded_ = true;
         this->status_clear_error();
       }
 
@@ -240,13 +259,8 @@ float MicroWakeWord::get_ordered_state_score() const {
         return;
       }
 
-      if (this->state_ != State::IDLE)
-      {
-        ESP_LOGW(TAG, "Wake word is already running");
-        return;
-      }
-
       this->reset_states_();
+      FrontendReset(&this->frontend_state_);
       this->set_state_(State::START_MICROPHONE);
     }
 

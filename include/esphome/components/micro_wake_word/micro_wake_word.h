@@ -42,6 +42,14 @@ namespace esphome
       void start();
       void stop();
 
+      // Keep the frontend, tensor arena, and interpreter resident while the
+      // microphone is stopped. Embedded clients that repeatedly hand one I2S
+      // controller between microphone and speaker can then pause/re-arm without
+      // allocator churn or changing inference state ownership.
+      void set_retain_resources_on_stop(bool retain) {
+        this->retain_resources_on_stop_ = retain;
+      }
+
       bool is_running() const { return this->state_ != State::IDLE; }
       State get_state() const { return this->state_; }
       float get_wake_word_probability() const;
@@ -125,6 +133,8 @@ namespace esphome
       bool detected_{false};
       std::string detected_wake_word_{""};
       CallbackManager<void(std::string)> detection_callbacks_{};
+      bool resources_loaded_{false};
+      bool retain_resources_on_stop_{false};
 
       void set_state_(State state);
 
