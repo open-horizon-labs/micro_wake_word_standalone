@@ -59,7 +59,10 @@ class KizzForwardSumDecoder final {
   // Each value must be a finite or -INFINITY normalized log probability.
   bool step_log_probs(const float log_probs[kOutputCount]);
 
-  Score score() const;
+  // Returns the score computed for the most recently appended frame. Scoring
+  // every configured suffix/path is intentionally done once per frame; callers
+  // such as the UI may read this value without repeating the CTC recurrence.
+  Score score() const { return this->current_score_; }
   bool detected() const { return this->last_detection_; }
   size_t buffered_frames() const { return this->frame_count_; }
   int32_t frame_index() const { return this->frame_index_; }
@@ -88,6 +91,7 @@ class KizzForwardSumDecoder final {
   static bool valid_log_prob_(float value);
   void initialize_defaults_();
   bool append_log_probs_(const float log_probs[kOutputCount]);
+  Score compute_score_() const;
   float score_path_(size_t length, const uint8_t *path,
                     size_t path_length) const;
   Score score_window_(size_t length, int32_t start_frame) const;
@@ -107,6 +111,7 @@ class KizzForwardSumDecoder final {
   size_t cooldown_frames_{0};
   size_t cooldown_remaining_{0};
   bool last_detection_{false};
+  Score current_score_{};
 };
 
 }  // namespace micro_wake_word

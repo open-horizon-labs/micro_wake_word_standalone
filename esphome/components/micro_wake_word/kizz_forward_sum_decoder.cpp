@@ -42,6 +42,8 @@ void KizzForwardSumDecoder::reset() {
   this->frame_index_ = 0;
   this->cooldown_remaining_ = 0;
   this->last_detection_ = false;
+  this->current_score_ = {0, 0, kNegativeInfinity, kNegativeInfinity,
+                          kNegativeInfinity};
   for (size_t frame = 0; frame < kMaxWindowFrames; ++frame)
     for (size_t token = 0; token < kOutputCount; ++token)
       this->frames_[frame][token] = kNegativeInfinity;
@@ -54,6 +56,7 @@ bool KizzForwardSumDecoder::set_canonical_path(const uint8_t *path,
     if (path[i] >= kOutputCount || path[i] == kBlank) return false;
   this->canonical_length_ = static_cast<uint8_t>(length);
   for (size_t i = 0; i < length; ++i) this->canonical_[i] = path[i];
+  this->current_score_ = this->compute_score_();
   return true;
 }
 
@@ -76,6 +79,7 @@ bool KizzForwardSumDecoder::set_collision_paths(const uint8_t *paths,
     for (size_t j = 0; j < lengths[i]; ++j)
       this->collisions_[i][j] = paths[i * kMaxPathLength + j];
   }
+  this->current_score_ = this->compute_score_();
   return true;
 }
 
@@ -86,6 +90,7 @@ bool KizzForwardSumDecoder::set_window_lengths(const uint8_t *lengths,
     if (lengths[i] == 0 || lengths[i] > kMaxWindowFrames) return false;
   this->window_length_count_ = static_cast<uint8_t>(count);
   for (size_t i = 0; i < count; ++i) this->window_lengths_[i] = lengths[i];
+  this->current_score_ = this->compute_score_();
   return true;
 }
 
@@ -151,14 +156,14 @@ bool KizzForwardSumDecoder::append_log_probs_(
   if (this->frame_count_ < kMaxWindowFrames) ++this->frame_count_;
   ++this->frame_index_;
   this->last_detection_ = false;
+  this->current_score_ = this->compute_score_();
   if (this->cooldown_remaining_ > 0) {
     --this->cooldown_remaining_;
     return true;
   }
-  const Score current = this->score();
-  if (std::isfinite(current.canonical_fit) &&
-      current.canonical_fit >= this->threshold_ &&
-      current.collision_margin >= this->beta_) {
+  if (std::isfinite(this->current_score_.canonical_fit) &&
+      this->current_score_.canonical_fit >= this->threshold_ &&
+      this->current_score_.collision_margin >= this->beta_) {
     this->last_detection_ = true;
     this->cooldown_remaining_ = this->cooldown_frames_;
   }
@@ -214,7 +219,7 @@ KizzForwardSumDecoder::Score KizzForwardSumDecoder::score_window_(
   return result;
 }
 
-KizzForwardSumDecoder::Score KizzForwardSumDecoder::score() const {
+KizzForwardSumDecoder::Score KizzForwardSumDecoder::compute_score_() const {
   Score best{0, this->frame_index_, kNegativeInfinity, kNegativeInfinity,
              kNegativeInfinity};
   if (this->frame_count_ == 0) return best;
