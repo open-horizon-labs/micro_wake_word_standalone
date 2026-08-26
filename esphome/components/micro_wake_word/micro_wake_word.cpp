@@ -13,6 +13,7 @@
 #include <tensorflow/lite/micro/micro_interpreter.h>
 #include <tensorflow/lite/micro/micro_mutable_op_resolver.h>
 
+#include <algorithm>
 #include <cmath>
 
 namespace esphome
@@ -96,7 +97,7 @@ namespace esphome
       this->frontend_config_.log_scale.scale_shift = 6;
     }
 
-    void MicroWakeWord::add_wake_word_model(const uint8_t *model_start,
+void MicroWakeWord::add_wake_word_model(const uint8_t *model_start,
                                             float probability_cutoff,
                                             size_t sliding_window_average_size,
                                             const std::string &wake_word,
@@ -105,7 +106,20 @@ namespace esphome
       this->wake_word_models_.emplace_back(model_start, probability_cutoff,
                                            sliding_window_average_size, wake_word,
                                            tensor_arena_size);
-    }
+}
+
+void MicroWakeWord::set_wake_word_model_parameters(
+    float probability_cutoff, size_t sliding_window_size) {
+  for (auto &model : this->wake_word_models_)
+    model.set_detection_parameters(probability_cutoff, sliding_window_size);
+}
+
+float MicroWakeWord::get_wake_word_probability() const {
+  float probability = 0.0f;
+  for (const auto &model : this->wake_word_models_)
+    probability = std::max(probability, model.current_probability());
+  return probability;
+}
 
 #ifdef USE_MICRO_WAKE_WORD_VAD
     void MicroWakeWord::add_vad_model(const uint8_t *model_start,

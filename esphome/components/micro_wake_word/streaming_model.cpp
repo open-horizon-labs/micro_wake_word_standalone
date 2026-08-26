@@ -152,6 +152,15 @@ void StreamingModel::reset_probabilities() {
   }
 }
 
+float StreamingModel::current_probability() const {
+  if (this->recent_streaming_probabilities_.empty()) return 0.0f;
+  uint32_t sum = 0;
+  for (const auto probability : this->recent_streaming_probabilities_)
+    sum += probability;
+  return static_cast<float>(sum) /
+         static_cast<float>(255 * this->recent_streaming_probabilities_.size());
+}
+
 WakeWordModel::WakeWordModel(const uint8_t *model_start,
                              float probability_cutoff,
                              size_t sliding_window_average_size,
@@ -166,14 +175,7 @@ WakeWordModel::WakeWordModel(const uint8_t *model_start,
 };
 
 bool WakeWordModel::determine_detected() {
-  uint32_t sum = 0;
-  for (auto &prob : this->recent_streaming_probabilities_) {
-    sum += prob;
-  }
-
-  float sliding_window_average =
-      static_cast<float>(sum) /
-      static_cast<float>(255 * this->sliding_window_size_);
+  const float sliding_window_average = this->current_probability();
 
   // Detect the wake word if the sliding window average is above the cutoff
   if (sliding_window_average > this->probability_cutoff_) {
@@ -186,6 +188,14 @@ bool WakeWordModel::determine_detected() {
     return true;
   }
   return false;
+}
+
+void WakeWordModel::set_detection_parameters(float probability_cutoff,
+                                              size_t sliding_window_size) {
+  this->probability_cutoff_ = probability_cutoff;
+  this->sliding_window_size_ = sliding_window_size;
+  this->recent_streaming_probabilities_.assign(sliding_window_size, 0);
+  this->last_n_index_ = 0;
 }
 
 VADModel::VADModel(const uint8_t *model_start, float probability_cutoff,
