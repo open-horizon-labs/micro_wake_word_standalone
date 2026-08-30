@@ -5,6 +5,7 @@
 #ifdef USE_ESP_IDF
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esphome/core/helpers.h"
 
 #include <frontend.h>
@@ -32,6 +33,34 @@ namespace esphome
     float MicroWakeWord::get_setup_priority() const
     {
       return setup_priority::AFTER_CONNECTION;
+    }
+
+    void MicroWakeWord::apply_performance_callback_(StreamingModel *model)
+    {
+      if (model != nullptr)
+        model->set_performance_callback(this->performance_callback_,
+                                        this->performance_callback_context_);
+    }
+
+    void MicroWakeWord::report_performance_(PerformanceEvent event,
+                                             uint32_t elapsed_us) const
+    {
+      if (this->performance_callback_ != nullptr)
+        this->performance_callback_(this->performance_callback_context_,
+                                    event, elapsed_us);
+    }
+
+    void MicroWakeWord::set_performance_callback(PerformanceCallback callback,
+                                                  void *context)
+    {
+      this->performance_callback_ = callback;
+      this->performance_callback_context_ = context;
+      for (auto &model : this->wake_word_models_)
+        this->apply_performance_callback_(&model);
+      this->apply_performance_callback_(this->ordered_state_model_.get());
+#ifdef USE_MICRO_WAKE_WORD_VAD
+      this->apply_performance_callback_(this->vad_model_.get());
+#endif
     }
 
     static const char *micro_wake_word_state_to_string(State state)
@@ -108,6 +137,7 @@ void MicroWakeWord::add_wake_word_model(const uint8_t *model_start,
       this->wake_word_models_.emplace_back(model_start, probability_cutoff,
                                            sliding_window_average_size, wake_word,
                                            tensor_arena_size);
+      this->apply_performance_callback_(&this->wake_word_models_.back());
 }
 
 void MicroWakeWord::add_ordered_state_model(
@@ -117,6 +147,7 @@ void MicroWakeWord::add_ordered_state_model(
   this->ordered_state_model_ = make_unique<OrderedStateModel>(
       model_start, raw_score_threshold, collision_beta,
       display_probability_cutoff, wake_word, tensor_arena_size);
+  this->apply_performance_callback_(this->ordered_state_model_.get());
 }
 
 void MicroWakeWord::set_wake_word_model_parameters(
@@ -155,6 +186,7 @@ float MicroWakeWord::get_ordered_state_score() const {
     {
       this->vad_model_ = make_unique<VADModel>(
           model_start, probability_cutoff, sliding_window_size, tensor_arena_size);
+      this->apply_performance_callback_(this->vad_model_.get());
     }
 #endif
 
@@ -308,9 +340,14 @@ float MicroWakeWord::get_ordered_state_score() const {
                  bytes_free, bytes_read);
 
         this->ring_buffer_->reset();
+        ++this->runtime_counters_.ring_buffer_overflow_resets;
       }
 
-      return this->ring_buffer_->write((void *)this->input_buffer_, bytes_read);
+      const size_t bytes_written =
+          this->ring_buffer_->write((void *)this->input_buffer_, bytes_read);
+      if (bytes_written < bytes_read)
+        ++this->runtime_counters_.partial_ring_writes;
+      return bytes_written;
     }
 
     bool MicroWakeWord::allocate_buffers_()
@@ -420,6 +457,7 @@ float MicroWakeWord::get_ordered_state_score() const {
     void MicroWakeWord::update_model_probabilities_()
     {
       int8_t audio_features[PREPROCESSOR_FEATURE_SIZE];
+      const int64_t hop_started_at = esp_timer_get_time();
 
       if (!this->generate_features_for_window_(audio_features))
       {
@@ -439,6 +477,9 @@ float MicroWakeWord::get_ordered_state_score() const {
 #ifdef USE_MICRO_WAKE_WORD_VAD
       this->vad_model_->perform_streaming_inference(audio_features);
 #endif
+      this->report_performance_(PerformanceEvent::PIPELINE_HOP,
+                                static_cast<uint32_t>(
+                                    esp_timer_get_time() - hop_started_at));
     }
 
     bool MicroWakeWord::detect_wake_words_()
@@ -515,13 +556,18 @@ float MicroWakeWord::get_ordered_state_score() const {
         ESP_LOGD(TAG, "Partial Read of Data by Model");
         ESP_LOGD(TAG, "Could only read %d bytes when required %d bytes ",
                  bytes_read, (int)(this->new_samples_to_get_() * sizeof(int16_t)));
+        ++this->runtime_counters_.partial_feature_reads;
         return false;
       }
 
       size_t num_samples_read;
+      const int64_t frontend_started_at = esp_timer_get_time();
       struct FrontendOutput frontend_output = FrontendProcessSamples(
           &this->frontend_state_, this->preprocessor_audio_buffer_,
           this->new_samples_to_get_(), &num_samples_read);
+      this->report_performance_(PerformanceEvent::FRONTEND,
+                                static_cast<uint32_t>(
+                                    esp_timer_get_time() - frontend_started_at));
 
       for (size_t i = 0; i < frontend_output.size; ++i)
       {

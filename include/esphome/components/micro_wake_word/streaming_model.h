@@ -11,11 +11,29 @@
 #include <tensorflow/lite/micro/micro_mutable_op_resolver.h>
 
 #include <cmath>
+#include <cstdint>
 
 namespace esphome {
 namespace micro_wake_word {
 
 static const uint32_t STREAMING_MODEL_VARIABLE_ARENA_SIZE = 1024;
+
+/**
+ * Lightweight timing event emitted immediately after a measured operation.
+ *
+ * The callback runs on the audio/inference task. It must not allocate, block,
+ * or call back into the model. Durations are measured in microseconds and are
+ * truncated to uint32_t, which is sufficient for an individual operation.
+ */
+enum class PerformanceEvent : uint8_t {
+  FRONTEND,
+  MODEL_INVOKE,
+  ORDERED_PRIMER_INVOKE,
+  PIPELINE_HOP,
+};
+
+using PerformanceCallback = void (*)(void *context, PerformanceEvent event,
+                                     uint32_t elapsed_us);
 
 class StreamingModel {
  public:
@@ -23,6 +41,12 @@ class StreamingModel {
   virtual bool determine_detected() = 0;
 
   bool perform_streaming_inference(const int8_t features[PREPROCESSOR_FEATURE_SIZE]);
+
+  /** Installs a non-owning, allocation-free callback for completed invokes. */
+  void set_performance_callback(PerformanceCallback callback, void *context) {
+    this->performance_callback_ = callback;
+    this->performance_callback_context_ = context;
+  }
 
   /// @brief Returns the mean probability in the active detection window.
   float current_probability() const;
@@ -56,6 +80,14 @@ class StreamingModel {
   std::unique_ptr<tflite::MicroInterpreter> interpreter_;
   tflite::MicroResourceVariables *mrv_{nullptr};
   tflite::MicroAllocator *ma_{nullptr};
+  PerformanceCallback performance_callback_{nullptr};
+  void *performance_callback_context_{nullptr};
+
+  void report_performance_(PerformanceEvent event, uint32_t elapsed_us) const {
+    if (this->performance_callback_ != nullptr)
+      this->performance_callback_(this->performance_callback_context_, event,
+                                  elapsed_us);
+  }
 };
 
 class WakeWordModel final : public StreamingModel {

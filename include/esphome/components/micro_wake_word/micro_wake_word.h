@@ -31,6 +31,13 @@ namespace esphome
     // The number of audio slices to process before accepting a positive detection
     static const uint8_t MIN_SLICES_BEFORE_DETECTION = 74;
 
+    /** Cumulative audio-loss causes since the last explicit counter reset. */
+    struct RuntimeCounters {
+      uint32_t ring_buffer_overflow_resets;
+      uint32_t partial_ring_writes;
+      uint32_t partial_feature_reads;
+    };
+
     class MicroWakeWord : public Component
     {
     public:
@@ -49,6 +56,20 @@ namespace esphome
       void set_retain_resources_on_stop(bool retain) {
         this->retain_resources_on_stop_ = retain;
       }
+
+      /**
+       * Installs a non-owning callback for completed frontend and model work.
+       *
+       * The callback runs synchronously in the wake-word loop and must not
+       * allocate or block. Existing models and models added later use it.
+       */
+      void set_performance_callback(PerformanceCallback callback, void *context);
+
+      /** Copies cumulative audio-loss counters. */
+      RuntimeCounters runtime_counters() const { return this->runtime_counters_; }
+
+      /** Clears cumulative runtime counters without changing pipeline state. */
+      void reset_runtime_counters() { this->runtime_counters_ = {}; }
 
       bool is_running() const { return this->state_ != State::IDLE; }
       State get_state() const { return this->state_; }
@@ -135,6 +156,9 @@ namespace esphome
       CallbackManager<void(std::string)> detection_callbacks_{};
       bool resources_loaded_{false};
       bool retain_resources_on_stop_{false};
+      PerformanceCallback performance_callback_{nullptr};
+      void *performance_callback_context_{nullptr};
+      RuntimeCounters runtime_counters_{};
 
       void set_state_(State state);
 
@@ -203,6 +227,10 @@ namespace esphome
       /// @brief Returns true if successfully registered the streaming model's
       /// TensorFlow operations
       bool register_streaming_ops_(tflite::MicroMutableOpResolver<20> &op_resolver);
+
+      void apply_performance_callback_(StreamingModel *model);
+      void report_performance_(PerformanceEvent event,
+                               uint32_t elapsed_us) const;
 
       inline uint16_t new_samples_to_get_()
       {

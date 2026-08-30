@@ -3,6 +3,7 @@
 #include "esphome/components/micro_wake_word/streaming_model.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esphome/core/helpers.h"
 
 #include <algorithm>
@@ -130,7 +131,11 @@ bool StreamingModel::perform_streaming_inference(
     if (this->current_stride_step_ >= stride) {
       this->current_stride_step_ = 0;
 
+      const int64_t invoke_started_at = esp_timer_get_time();
       TfLiteStatus invoke_status = this->interpreter_->Invoke();
+      this->report_performance_(PerformanceEvent::MODEL_INVOKE,
+                                static_cast<uint32_t>(
+                                    esp_timer_get_time() - invoke_started_at));
       if (invoke_status != kTfLiteOk) {
         ESP_LOGW(TAG, "Streaming interpreter invoke failed");
         return false;
@@ -331,7 +336,12 @@ bool OrderedStateModel::perform_ordered_inference(
     // This call establishes the same recurrent/streaming state as the
     // offline phase-primer.  Its logits correspond to the artificial zero
     // prefix and the observed frames 0/1, so they must not reach the decoder.
-    if (this->interpreter_->Invoke() != kTfLiteOk) {
+    const int64_t primer_invoke_started_at = esp_timer_get_time();
+    const TfLiteStatus primer_invoke_status = this->interpreter_->Invoke();
+    this->report_performance_(PerformanceEvent::ORDERED_PRIMER_INVOKE,
+                              static_cast<uint32_t>(
+                                  esp_timer_get_time() - primer_invoke_started_at));
+    if (primer_invoke_status != kTfLiteOk) {
       ESP_LOGW(TAG, "Ordered model primer invoke failed");
       return false;
     }
