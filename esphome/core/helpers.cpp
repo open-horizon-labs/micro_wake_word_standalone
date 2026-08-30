@@ -40,7 +40,9 @@
 #include <random>
 #endif
 #ifdef USE_ESP32
-#include "esp32/rom/crc.h"
+#include "esp_rom_crc.h"
+#define crc16_le esp_rom_crc16_le
+#define crc16_be esp_rom_crc16_be
 #endif
 
 #if defined(CONFIG_SOC_IEEE802154_SUPPORTED) || defined(USE_ESP32_IGNORE_EFUSE_MAC_CRC)

@@ -31,6 +31,19 @@ namespace esphome
     // The number of audio slices to process before accepting a positive detection
     static const uint8_t MIN_SLICES_BEFORE_DETECTION = 74;
 
+    /** Cumulative audio-loss causes since the last explicit counter reset. */
+    struct RuntimeCounters {
+      uint32_t ring_buffer_overflow_resets;
+      uint32_t partial_ring_writes;
+      uint32_t partial_feature_reads;
+    };
+
+    using FeatureCallback = void (*)(
+        void *context,
+        const int8_t features[PREPROCESSOR_FEATURE_SIZE]);
+    using CandidateGateCallback = bool (*)(void *context,
+                                           const char *wake_word);
+
     class MicroWakeWord : public Component
     {
     public:
@@ -42,7 +55,45 @@ namespace esphome
       void start();
       void stop();
 
+      // Keep the frontend, tensor arena, and interpreter resident while the
+      // microphone is stopped. Embedded clients that repeatedly hand one I2S
+      // controller between microphone and speaker can then pause/re-arm without
+      // allocator churn or changing inference state ownership.
+      void set_retain_resources_on_stop(bool retain) {
+        this->retain_resources_on_stop_ = retain;
+      }
+
+      /**
+       * Installs a non-owning callback for completed frontend and model work.
+       *
+       * The callback runs synchronously in the wake-word loop and must not
+       * allocate or block. Existing models and models added later use it.
+       */
+      void set_performance_callback(PerformanceCallback callback, void *context);
+
+      // Feature observers and candidate gates run synchronously in the wake
+      // loop. They must not allocate; a gate may perform one bounded verifier
+      // inference before the microphone is stopped.
+      void set_feature_callback(FeatureCallback callback, void *context) {
+        this->feature_callback_ = callback;
+        this->feature_callback_context_ = context;
+      }
+      void set_candidate_gate_callback(CandidateGateCallback callback,
+                                       void *context) {
+        this->candidate_gate_callback_ = callback;
+        this->candidate_gate_callback_context_ = context;
+      }
+
+      /** Copies cumulative audio-loss counters. */
+      RuntimeCounters runtime_counters() const { return this->runtime_counters_; }
+
+      /** Clears cumulative runtime counters without changing pipeline state. */
+      void reset_runtime_counters() { this->runtime_counters_ = {}; }
+
       bool is_running() const { return this->state_ != State::IDLE; }
+      State get_state() const { return this->state_; }
+      float get_wake_word_probability() const;
+      float get_ordered_state_score() const;
 
       void set_features_step_size(uint8_t step_size)
       {
@@ -62,6 +113,25 @@ namespace esphome
                                size_t sliding_window_average_size,
                                const std::string &wake_word,
                                size_t tensor_arena_size);
+
+      void add_ordered_state_model(const uint8_t *model_start,
+                                   float raw_score_threshold,
+                                   float collision_beta,
+                                   float display_probability_cutoff,
+                                   const std::string &wake_word,
+                                   size_t tensor_arena_size);
+
+      void add_generic_ordered_state_model(
+          const uint8_t *model_start, float raw_score_threshold,
+          float display_probability_cutoff, const std::string &wake_word,
+          size_t tensor_arena_size);
+
+      void set_wake_word_model_parameters(float probability_cutoff,
+                                          size_t sliding_window_size);
+      void set_ordered_state_model_threshold(float raw_score_threshold,
+                                             float display_probability_cutoff);
+      void set_generic_ordered_state_model_threshold(
+          float raw_score_threshold, float display_probability_cutoff);
 
       void add_detection_callback(std::function<void(std::string)> &&detection_callback)
       {
@@ -83,6 +153,8 @@ namespace esphome
       std::unique_ptr<RingBuffer> ring_buffer_;
 
       std::vector<WakeWordModel> wake_word_models_;
+      std::unique_ptr<OrderedStateModel> ordered_state_model_;
+      std::unique_ptr<GenericOrderedStateModel> generic_ordered_state_model_;
 
 #ifdef USE_MICRO_WAKE_WORD_VAD
       std::unique_ptr<VADModel> vad_model_;
@@ -109,6 +181,15 @@ namespace esphome
       bool detected_{false};
       std::string detected_wake_word_{""};
       CallbackManager<void(std::string)> detection_callbacks_{};
+      bool resources_loaded_{false};
+      bool retain_resources_on_stop_{false};
+      PerformanceCallback performance_callback_{nullptr};
+      void *performance_callback_context_{nullptr};
+      RuntimeCounters runtime_counters_{};
+      FeatureCallback feature_callback_{nullptr};
+      void *feature_callback_context_{nullptr};
+      CandidateGateCallback candidate_gate_callback_{nullptr};
+      void *candidate_gate_callback_context_{nullptr};
 
       void set_state_(State state);
 
@@ -159,6 +240,7 @@ namespace esphome
        * @return True if a wake word is predicted, false otherwise
        */
       bool detect_wake_words_();
+      bool candidate_gate_accepts_(const std::string &wake_word) const;
 
       /** Generates features for a window of audio samples
        *
@@ -177,6 +259,10 @@ namespace esphome
       /// @brief Returns true if successfully registered the streaming model's
       /// TensorFlow operations
       bool register_streaming_ops_(tflite::MicroMutableOpResolver<20> &op_resolver);
+
+      void apply_performance_callback_(StreamingModel *model);
+      void report_performance_(PerformanceEvent event,
+                               uint32_t elapsed_us) const;
 
       inline uint16_t new_samples_to_get_()
       {

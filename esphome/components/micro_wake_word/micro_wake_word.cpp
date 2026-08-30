@@ -5,6 +5,7 @@
 #ifdef USE_ESP_IDF
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esphome/core/helpers.h"
 
 #include <frontend.h>
@@ -13,6 +14,7 @@
 #include <tensorflow/lite/micro/micro_interpreter.h>
 #include <tensorflow/lite/micro/micro_mutable_op_resolver.h>
 
+#include <algorithm>
 #include <cmath>
 
 namespace esphome
@@ -31,6 +33,36 @@ namespace esphome
     float MicroWakeWord::get_setup_priority() const
     {
       return setup_priority::AFTER_CONNECTION;
+    }
+
+    void MicroWakeWord::apply_performance_callback_(StreamingModel *model)
+    {
+      if (model != nullptr)
+        model->set_performance_callback(this->performance_callback_,
+                                        this->performance_callback_context_);
+    }
+
+    void MicroWakeWord::report_performance_(PerformanceEvent event,
+                                             uint32_t elapsed_us) const
+    {
+      if (this->performance_callback_ != nullptr)
+        this->performance_callback_(this->performance_callback_context_,
+                                    event, elapsed_us);
+    }
+
+    void MicroWakeWord::set_performance_callback(PerformanceCallback callback,
+                                                  void *context)
+    {
+      this->performance_callback_ = callback;
+      this->performance_callback_context_ = context;
+      for (auto &model : this->wake_word_models_)
+        this->apply_performance_callback_(&model);
+      this->apply_performance_callback_(this->ordered_state_model_.get());
+      this->apply_performance_callback_(
+          this->generic_ordered_state_model_.get());
+#ifdef USE_MICRO_WAKE_WORD_VAD
+      this->apply_performance_callback_(this->vad_model_.get());
+#endif
     }
 
     static const char *micro_wake_word_state_to_string(State state)
@@ -62,6 +94,10 @@ namespace esphome
       {
         model.log_model_config();
       }
+      if (this->ordered_state_model_ != nullptr)
+        this->ordered_state_model_->log_model_config();
+      if (this->generic_ordered_state_model_ != nullptr)
+        this->generic_ordered_state_model_->log_model_config();
 #ifdef USE_MICRO_WAKE_WORD_VAD
       this->vad_model_->log_model_config();
 #endif
@@ -96,7 +132,7 @@ namespace esphome
       this->frontend_config_.log_scale.scale_shift = 6;
     }
 
-    void MicroWakeWord::add_wake_word_model(const uint8_t *model_start,
+void MicroWakeWord::add_wake_word_model(const uint8_t *model_start,
                                             float probability_cutoff,
                                             size_t sliding_window_average_size,
                                             const std::string &wake_word,
@@ -105,7 +141,68 @@ namespace esphome
       this->wake_word_models_.emplace_back(model_start, probability_cutoff,
                                            sliding_window_average_size, wake_word,
                                            tensor_arena_size);
-    }
+      this->apply_performance_callback_(&this->wake_word_models_.back());
+}
+
+void MicroWakeWord::add_ordered_state_model(
+    const uint8_t *model_start, float raw_score_threshold,
+    float collision_beta, float display_probability_cutoff,
+    const std::string &wake_word, size_t tensor_arena_size) {
+  this->ordered_state_model_ = make_unique<OrderedStateModel>(
+      model_start, raw_score_threshold, collision_beta,
+      display_probability_cutoff, wake_word, tensor_arena_size);
+  this->apply_performance_callback_(this->ordered_state_model_.get());
+}
+
+void MicroWakeWord::add_generic_ordered_state_model(
+    const uint8_t *model_start, float raw_score_threshold,
+    float display_probability_cutoff, const std::string &wake_word,
+    size_t tensor_arena_size) {
+  this->generic_ordered_state_model_ = make_unique<GenericOrderedStateModel>(
+      model_start, raw_score_threshold, display_probability_cutoff, wake_word,
+      tensor_arena_size);
+  this->apply_performance_callback_(
+      this->generic_ordered_state_model_.get());
+}
+
+void MicroWakeWord::set_wake_word_model_parameters(
+    float probability_cutoff, size_t sliding_window_size) {
+  for (auto &model : this->wake_word_models_)
+    model.set_detection_parameters(probability_cutoff, sliding_window_size);
+}
+
+void MicroWakeWord::set_ordered_state_model_threshold(
+    float raw_score_threshold, float display_probability_cutoff) {
+  if (this->ordered_state_model_ != nullptr)
+    this->ordered_state_model_->set_detection_threshold(
+        raw_score_threshold, display_probability_cutoff);
+}
+
+void MicroWakeWord::set_generic_ordered_state_model_threshold(
+    float raw_score_threshold, float display_probability_cutoff) {
+  if (this->generic_ordered_state_model_ != nullptr)
+    this->generic_ordered_state_model_->set_detection_threshold(
+        raw_score_threshold, display_probability_cutoff);
+}
+
+float MicroWakeWord::get_wake_word_probability() const {
+  if (this->generic_ordered_state_model_ != nullptr)
+    return this->generic_ordered_state_model_->ordered_probability();
+  if (this->ordered_state_model_ != nullptr)
+    return this->ordered_state_model_->ordered_probability();
+  float probability = 0.0f;
+  for (const auto &model : this->wake_word_models_)
+    probability = std::max(probability, model.current_probability());
+  return probability;
+}
+
+float MicroWakeWord::get_ordered_state_score() const {
+  if (this->generic_ordered_state_model_ != nullptr)
+    return this->generic_ordered_state_model_->completion_score();
+  return this->ordered_state_model_ != nullptr
+             ? this->ordered_state_model_->completion_score()
+             : -INFINITY;
+}
 
 #ifdef USE_MICRO_WAKE_WORD_VAD
     void MicroWakeWord::add_vad_model(const uint8_t *model_start,
@@ -115,6 +212,7 @@ namespace esphome
     {
       this->vad_model_ = make_unique<VADModel>(
           model_start, probability_cutoff, sliding_window_size, tensor_arena_size);
+      this->apply_performance_callback_(this->vad_model_.get());
     }
 #endif
 
@@ -155,8 +253,19 @@ namespace esphome
         this->microphone_->stop();
         this->set_state_(State::STOPPING_MICROPHONE);
         this->high_freq_.stop();
-        this->unload_models_();
-        this->deallocate_buffers_();
+        if (this->retain_resources_on_stop_)
+        {
+          // A retained detector is reset before the next start(), but its
+          // allocations remain stable across microphone/speaker handoffs.
+          this->reset_states_();
+          FrontendReset(&this->frontend_state_);
+        }
+        else
+        {
+          this->unload_models_();
+          this->deallocate_buffers_();
+          this->resources_loaded_ = false;
+        }
         break;
       case State::STOPPING_MICROPHONE:
         if (this->microphone_->is_stopped())
@@ -184,13 +293,21 @@ namespace esphome
         return;
       }
 
-      if (!this->load_models_() || !this->allocate_buffers_())
+      if (this->state_ != State::IDLE)
+      {
+        ESP_LOGW(TAG, "Wake word is already running");
+        return;
+      }
+
+      if (!this->resources_loaded_ &&
+          (!this->load_models_() || !this->allocate_buffers_()))
       {
         ESP_LOGE(TAG, "Failed to load the wake word model(s) or allocate buffers");
         this->status_set_error();
       }
       else
       {
+        this->resources_loaded_ = true;
         this->status_clear_error();
       }
 
@@ -200,13 +317,8 @@ namespace esphome
         return;
       }
 
-      if (this->state_ != State::IDLE)
-      {
-        ESP_LOGW(TAG, "Wake word is already running");
-        return;
-      }
-
       this->reset_states_();
+      FrontendReset(&this->frontend_state_);
       this->set_state_(State::START_MICROPHONE);
     }
 
@@ -254,9 +366,14 @@ namespace esphome
                  bytes_free, bytes_read);
 
         this->ring_buffer_->reset();
+        ++this->runtime_counters_.ring_buffer_overflow_resets;
       }
 
-      return this->ring_buffer_->write((void *)this->input_buffer_, bytes_read);
+      const size_t bytes_written =
+          this->ring_buffer_->write((void *)this->input_buffer_, bytes_read);
+      if (bytes_written < bytes_read)
+        ++this->runtime_counters_.partial_ring_writes;
+      return bytes_written;
     }
 
     bool MicroWakeWord::allocate_buffers_()
@@ -331,6 +448,19 @@ namespace esphome
           return false;
         }
       }
+      if (this->ordered_state_model_ != nullptr &&
+          !this->ordered_state_model_->load_model(this->streaming_op_resolver_))
+      {
+        ESP_LOGE(TAG, "Failed to initialize ordered wake model.");
+        return false;
+      }
+      if (this->generic_ordered_state_model_ != nullptr &&
+          !this->generic_ordered_state_model_->load_model(
+              this->streaming_op_resolver_))
+      {
+        ESP_LOGE(TAG, "Failed to initialize generic ordered wake model.");
+        return false;
+      }
 #ifdef USE_MICRO_WAKE_WORD_VAD
       if (!this->vad_model_->load_model(this->streaming_op_resolver_))
       {
@@ -350,6 +480,10 @@ namespace esphome
       {
         model.unload_model();
       }
+      if (this->ordered_state_model_ != nullptr)
+        this->ordered_state_model_->unload_model();
+      if (this->generic_ordered_state_model_ != nullptr)
+        this->generic_ordered_state_model_->unload_model();
 #ifdef USE_MICRO_WAKE_WORD_VAD
       this->vad_model_->unload_model();
 #endif
@@ -358,11 +492,16 @@ namespace esphome
     void MicroWakeWord::update_model_probabilities_()
     {
       int8_t audio_features[PREPROCESSOR_FEATURE_SIZE];
+      const int64_t hop_started_at = esp_timer_get_time();
 
       if (!this->generate_features_for_window_(audio_features))
       {
         return;
       }
+
+      if (this->feature_callback_ != nullptr)
+        this->feature_callback_(this->feature_callback_context_,
+                                audio_features);
 
       // Increase the counter since the last positive detection
       this->ignore_windows_ = std::min(this->ignore_windows_ + 1, 0);
@@ -372,9 +511,17 @@ namespace esphome
         // Perform inference
         model.perform_streaming_inference(audio_features);
       }
+      if (this->ordered_state_model_ != nullptr)
+        this->ordered_state_model_->perform_ordered_inference(audio_features);
+      if (this->generic_ordered_state_model_ != nullptr)
+        this->generic_ordered_state_model_->perform_ordered_inference(
+            audio_features);
 #ifdef USE_MICRO_WAKE_WORD_VAD
       this->vad_model_->perform_streaming_inference(audio_features);
 #endif
+      this->report_performance_(PerformanceEvent::PIPELINE_HOP,
+                                static_cast<uint32_t>(
+                                    esp_timer_get_time() - hop_started_at));
     }
 
     bool MicroWakeWord::detect_wake_words_()
@@ -397,8 +544,11 @@ namespace esphome
           if (vad_state)
           {
 #endif
-            this->detected_wake_word_ = model.get_wake_word();
-            return true;
+            if (this->candidate_gate_accepts_(model.get_wake_word())) {
+              this->detected_wake_word_ = model.get_wake_word();
+              return true;
+            }
+            model.reset_probabilities();
 #ifdef USE_MICRO_WAKE_WORD_VAD
           }
           else
@@ -410,7 +560,39 @@ namespace esphome
         }
       }
 
+      if (this->ordered_state_model_ != nullptr &&
+          this->ordered_state_model_->determine_detected())
+      {
+        if (this->candidate_gate_accepts_(
+                this->ordered_state_model_->get_wake_word())) {
+          this->detected_wake_word_ =
+              this->ordered_state_model_->get_wake_word();
+          return true;
+        }
+        this->ordered_state_model_->reset_decoder();
+      }
+
+      if (this->generic_ordered_state_model_ != nullptr &&
+          this->generic_ordered_state_model_->determine_detected())
+      {
+        if (this->candidate_gate_accepts_(
+                this->generic_ordered_state_model_->get_wake_word())) {
+          this->detected_wake_word_ =
+              this->generic_ordered_state_model_->get_wake_word();
+          return true;
+        }
+        this->generic_ordered_state_model_->reset_decoder();
+      }
+
       return false;
+    }
+
+    bool MicroWakeWord::candidate_gate_accepts_(
+        const std::string &wake_word) const
+    {
+      return this->candidate_gate_callback_ == nullptr ||
+             this->candidate_gate_callback_(
+                 this->candidate_gate_callback_context_, wake_word.c_str());
     }
 
     bool MicroWakeWord::has_enough_samples_()
@@ -443,13 +625,18 @@ namespace esphome
         ESP_LOGD(TAG, "Partial Read of Data by Model");
         ESP_LOGD(TAG, "Could only read %d bytes when required %d bytes ",
                  bytes_read, (int)(this->new_samples_to_get_() * sizeof(int16_t)));
+        ++this->runtime_counters_.partial_feature_reads;
         return false;
       }
 
       size_t num_samples_read;
+      const int64_t frontend_started_at = esp_timer_get_time();
       struct FrontendOutput frontend_output = FrontendProcessSamples(
           &this->frontend_state_, this->preprocessor_audio_buffer_,
           this->new_samples_to_get_(), &num_samples_read);
+      this->report_performance_(PerformanceEvent::FRONTEND,
+                                static_cast<uint32_t>(
+                                    esp_timer_get_time() - frontend_started_at));
 
       for (size_t i = 0; i < frontend_output.size; ++i)
       {
@@ -494,6 +681,10 @@ namespace esphome
       {
         model.reset_probabilities();
       }
+      if (this->ordered_state_model_ != nullptr)
+        this->ordered_state_model_->reset_decoder();
+      if (this->generic_ordered_state_model_ != nullptr)
+        this->generic_ordered_state_model_->reset_decoder();
 #ifdef USE_MICRO_WAKE_WORD_VAD
       this->vad_model_->reset_probabilities();
 #endif
