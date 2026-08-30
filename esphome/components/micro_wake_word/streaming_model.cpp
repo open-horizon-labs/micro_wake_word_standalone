@@ -373,6 +373,129 @@ bool OrderedStateModel::determine_detected() {
   return this->decoder_.detected();
 }
 
+GenericOrderedStateModel::GenericOrderedStateModel(
+    const uint8_t *model_start, float raw_score_threshold,
+    float display_probability_cutoff, const std::string &wake_word,
+    size_t tensor_arena_size, size_t primer_offset) {
+  this->model_start_ = model_start;
+  this->tensor_arena_size_ = tensor_arena_size;
+  this->wake_word_ = wake_word;
+  this->sliding_window_size_ = 1;
+  this->last_n_index_ = 0;
+  this->recent_streaming_probabilities_.resize(1, 0);
+  this->primer_ = OrderedStateStreamPrimer(primer_offset);
+  this->reset_decoder();
+  this->set_detection_threshold(raw_score_threshold,
+                                display_probability_cutoff);
+}
+
+bool GenericOrderedStateModel::output_tensor_is_valid_(
+    const TfLiteTensor *output) const {
+  return output != nullptr && output->type == kTfLiteUInt8 &&
+         output->dims->size == 3 && output->dims->data[0] == 1 &&
+         output->dims->data[1] == 1 &&
+         output->dims->data[2] == GenericOrderedStateDecoder::kOutputCount;
+}
+
+void GenericOrderedStateModel::log_model_config() {
+  ESP_LOGI(TAG, "    - Generic Ordered Wake Word: %s",
+           this->wake_word_.c_str());
+  ESP_LOGI(TAG, "      Raw score threshold: %.6f",
+           static_cast<double>(this->raw_score_threshold_));
+}
+
+void GenericOrderedStateModel::set_detection_threshold(
+    float raw_score_threshold, float display_probability_cutoff) {
+  if (!std::isfinite(raw_score_threshold)) return;
+  this->raw_score_threshold_ = raw_score_threshold;
+  this->display_probability_cutoff_ = std::max(
+      0.001f, std::min(0.999f, display_probability_cutoff));
+  this->decoder_.set_threshold(raw_score_threshold);
+}
+
+void GenericOrderedStateModel::reset_decoder() {
+  this->current_stride_step_ = 0;
+  this->primer_.reset();
+  this->decoder_.reset();
+  this->decoder_.set_threshold(this->raw_score_threshold_);
+  this->decoder_.set_transition_probabilities(0.6f, 0.4f);
+  this->completion_score_ = -INFINITY;
+}
+
+float GenericOrderedStateModel::ordered_probability() const {
+  if (!std::isfinite(this->completion_score_)) return 0.0f;
+  const float cutoff_logit = std::log(
+      this->display_probability_cutoff_ /
+      (1.0f - this->display_probability_cutoff_));
+  const float shifted = this->completion_score_ - this->raw_score_threshold_ +
+                        cutoff_logit;
+  if (shifted >= 40.0f) return 1.0f;
+  if (shifted <= -40.0f) return 0.0f;
+  return 1.0f / (1.0f + std::exp(-shifted));
+}
+
+bool GenericOrderedStateModel::perform_ordered_inference(
+    const int8_t features[PREPROCESSOR_FEATURE_SIZE]) {
+  if (!this->primer_.primed()) {
+    if (this->interpreter_ == nullptr) return false;
+    TfLiteTensor *input = this->interpreter_->input(0);
+    const uint8_t stride = input->dims->data[1];
+    if (stride != OrderedStateStreamPrimer::kStride ||
+        this->primer_.primer_offset() >= stride) {
+      ESP_LOGE(TAG,
+               "Generic ordered model primer requires a 3-frame input stride.");
+      return false;
+    }
+    int8_t primer[OrderedStateStreamPrimer::kStride]
+                 [PREPROCESSOR_FEATURE_SIZE];
+    if (!this->primer_.capture(features, primer,
+                               static_cast<int8_t>(input->params.zero_point)))
+      return true;
+    for (size_t row = 0; row < OrderedStateStreamPrimer::kStride; ++row) {
+      std::memcpy(tflite::GetTensorData<int8_t>(input) +
+                      row * PREPROCESSOR_FEATURE_SIZE,
+                  primer[row], PREPROCESSOR_FEATURE_SIZE);
+    }
+    const int64_t primer_invoke_started_at = esp_timer_get_time();
+    const TfLiteStatus status = this->interpreter_->Invoke();
+    this->report_performance_(PerformanceEvent::ORDERED_PRIMER_INVOKE,
+                              static_cast<uint32_t>(
+                                  esp_timer_get_time() - primer_invoke_started_at));
+    if (status != kTfLiteOk) {
+      ESP_LOGW(TAG, "Generic ordered model primer invoke failed");
+      return false;
+    }
+    this->current_stride_step_ = 0;
+    return true;
+  }
+
+  const uint8_t stride = this->interpreter_ == nullptr
+                             ? 0
+                             : this->interpreter_->input(0)->dims->data[1];
+  const bool emits_frame =
+      stride > 0 && this->current_stride_step_ + 1 >= stride;
+  if (!this->perform_streaming_inference(features)) return false;
+  if (!emits_frame) return true;
+
+  const TfLiteTensor *output = this->interpreter_->output(0);
+  if (!this->output_tensor_is_valid_(output) ||
+      output->bytes < GenericOrderedStateDecoder::kOutputCount)
+    return false;
+  if (!this->decoder_.step_quantized_uint8(
+          output->data.uint8, output->params.scale,
+          output->params.zero_point))
+    return false;
+  const GenericOrderedStateDecoder::Event event = this->decoder_.event();
+  this->completion_score_ = this->decoder_.detected()
+                                ? event.score
+                                : this->decoder_.completion_score();
+  return true;
+}
+
+bool GenericOrderedStateModel::determine_detected() {
+  return this->decoder_.detected();
+}
+
 }  // namespace micro_wake_word
 }  // namespace esphome
 

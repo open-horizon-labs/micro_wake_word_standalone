@@ -3,6 +3,7 @@
 #ifdef USE_ESP_IDF
 
 #include "preprocessor_settings.h"
+#include "esphome/components/micro_wake_word/generic_ordered_state_decoder.h"
 #include "esphome/components/micro_wake_word/kizz_forward_sum_decoder.h"
 #include "esphome/components/micro_wake_word/ordered_state_stream_primer.h"
 
@@ -152,6 +153,45 @@ class OrderedStateModel final : public StreamingModel {
   float collision_beta_{0.0f};
   float display_probability_cutoff_{0.70f};
   KizzForwardSumDecoder decoder_;
+  OrderedStateStreamPrimer primer_;
+};
+
+// Streaming wrapper for the generic background/silence + ordered-state model.
+// Unlike OrderedStateModel, this class does not contain a CTC vocabulary or
+// collision paths; it implements the exact left-to-right recurrence bound by
+// the converted model artifact.
+class GenericOrderedStateModel final : public StreamingModel {
+ public:
+  GenericOrderedStateModel(
+      const uint8_t *model_start, float raw_score_threshold,
+      float display_probability_cutoff, const std::string &wake_word,
+      size_t tensor_arena_size,
+      size_t primer_offset = OrderedStateStreamPrimer::kMaxPrimerFrames);
+
+  void log_model_config() override;
+  bool determine_detected() override;
+  void set_detection_threshold(float raw_score_threshold,
+                               float display_probability_cutoff);
+  void reset_decoder();
+  float ordered_probability() const;
+  float completion_score() const { return this->completion_score_; }
+  const std::string &get_wake_word() const { return this->wake_word_; }
+  bool perform_ordered_inference(
+      const int8_t features[PREPROCESSOR_FEATURE_SIZE]);
+  size_t primer_offset() const { return this->primer_.primer_offset(); }
+  bool primer_complete() const { return this->primer_.primed(); }
+
+ protected:
+  bool output_tensor_is_valid_(const TfLiteTensor *output) const override;
+  const char *output_tensor_contract_() const override {
+    return "1x1x12 uint8";
+  }
+
+  std::string wake_word_;
+  float completion_score_{-INFINITY};
+  float raw_score_threshold_{0.0f};
+  float display_probability_cutoff_{0.70f};
+  GenericOrderedStateDecoder decoder_;
   OrderedStateStreamPrimer primer_;
 };
 

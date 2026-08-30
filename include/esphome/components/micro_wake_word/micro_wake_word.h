@@ -38,6 +38,12 @@ namespace esphome
       uint32_t partial_feature_reads;
     };
 
+    using FeatureCallback = void (*)(
+        void *context,
+        const int8_t features[PREPROCESSOR_FEATURE_SIZE]);
+    using CandidateGateCallback = bool (*)(void *context,
+                                           const char *wake_word);
+
     class MicroWakeWord : public Component
     {
     public:
@@ -64,6 +70,19 @@ namespace esphome
        * allocate or block. Existing models and models added later use it.
        */
       void set_performance_callback(PerformanceCallback callback, void *context);
+
+      // Feature observers and candidate gates run synchronously in the wake
+      // loop. They must not allocate; a gate may perform one bounded verifier
+      // inference before the microphone is stopped.
+      void set_feature_callback(FeatureCallback callback, void *context) {
+        this->feature_callback_ = callback;
+        this->feature_callback_context_ = context;
+      }
+      void set_candidate_gate_callback(CandidateGateCallback callback,
+                                       void *context) {
+        this->candidate_gate_callback_ = callback;
+        this->candidate_gate_callback_context_ = context;
+      }
 
       /** Copies cumulative audio-loss counters. */
       RuntimeCounters runtime_counters() const { return this->runtime_counters_; }
@@ -102,10 +121,17 @@ namespace esphome
                                    const std::string &wake_word,
                                    size_t tensor_arena_size);
 
+      void add_generic_ordered_state_model(
+          const uint8_t *model_start, float raw_score_threshold,
+          float display_probability_cutoff, const std::string &wake_word,
+          size_t tensor_arena_size);
+
       void set_wake_word_model_parameters(float probability_cutoff,
                                           size_t sliding_window_size);
       void set_ordered_state_model_threshold(float raw_score_threshold,
                                              float display_probability_cutoff);
+      void set_generic_ordered_state_model_threshold(
+          float raw_score_threshold, float display_probability_cutoff);
 
       void add_detection_callback(std::function<void(std::string)> &&detection_callback)
       {
@@ -128,6 +154,7 @@ namespace esphome
 
       std::vector<WakeWordModel> wake_word_models_;
       std::unique_ptr<OrderedStateModel> ordered_state_model_;
+      std::unique_ptr<GenericOrderedStateModel> generic_ordered_state_model_;
 
 #ifdef USE_MICRO_WAKE_WORD_VAD
       std::unique_ptr<VADModel> vad_model_;
@@ -159,6 +186,10 @@ namespace esphome
       PerformanceCallback performance_callback_{nullptr};
       void *performance_callback_context_{nullptr};
       RuntimeCounters runtime_counters_{};
+      FeatureCallback feature_callback_{nullptr};
+      void *feature_callback_context_{nullptr};
+      CandidateGateCallback candidate_gate_callback_{nullptr};
+      void *candidate_gate_callback_context_{nullptr};
 
       void set_state_(State state);
 
@@ -209,6 +240,7 @@ namespace esphome
        * @return True if a wake word is predicted, false otherwise
        */
       bool detect_wake_words_();
+      bool candidate_gate_accepts_(const std::string &wake_word) const;
 
       /** Generates features for a window of audio samples
        *
